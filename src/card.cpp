@@ -145,6 +145,10 @@ void render_card(const Draft& d, const std::string& default_wallet_uuid, Message
 
 } // namespace
 
+std::string format_date(const std::string& datetime, const std::string& today, const std::string& yesterday) {
+    return expense_date(datetime, today, yesterday);
+}
+
 int page_count(const Draft& d) {
     return std::max<int>(1, static_cast<int>((d.categories.size() + kPageSize - 1) / kPageSize));
 }

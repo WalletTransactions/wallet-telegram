@@ -88,3 +88,30 @@ TEST(wallet_status_names) {
     CHECK_EQ(std::string(wallet::status_name(PushResult::Status::AlreadyExists)), std::string("already_exists"));
     CHECK_EQ(std::string(wallet::status_name(PushResult::Status::MissingReference)), std::string("missing_reference"));
 }
+
+// Долговая операция (change telegram-debts): тот же батч «одна новая operation»,
+// меняются только счета — «кошелёк → долговой кошелёк», других таблиц нет.
+TEST(wallet_push_body_debt_transfer) {
+    wallet::Expense e = expense();
+    e.wallet_uuid = "w-1";   // acc_fr: кошелёк пользователя
+    e.category_uuid = "d-1"; // acc_to: долговой кошелёк контрагента
+    e.amount = "5000";
+    e.comment = "";
+    json b = wallet::push_body(e);
+    const json& changes = b.at("changes");
+    REQUIRE(changes.size() == 1u); // ни counterparty, ни account, ни account_debt — токен бота их не пишет
+    REQUIRE(changes.contains("operation"));
+    const json& op = changes.at("operation")[0];
+    CHECK_EQ(op.at("acc_fr_uuid").get<std::string>(), std::string("w-1"));
+    CHECK_EQ(op.at("acc_to_uuid").get<std::string>(), std::string("d-1"));
+    CHECK_EQ(op.at("amount").get<std::string>(), std::string("5000"));
+    CHECK(!op.contains("deleted"));
+    CHECK_EQ(op.size(), 6u);
+
+    // Возврат мне: из долгового кошелька в мой.
+    e.wallet_uuid = "d-1";
+    e.category_uuid = "w-1";
+    json back = wallet::push_body(e);
+    CHECK_EQ(back.at("changes").at("operation")[0].at("acc_fr_uuid").get<std::string>(), std::string("d-1"));
+    CHECK_EQ(back.at("changes").at("operation")[0].at("acc_to_uuid").get<std::string>(), std::string("w-1"));
+}

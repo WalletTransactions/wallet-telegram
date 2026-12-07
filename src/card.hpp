@@ -32,6 +32,10 @@ Message render(const drafts::Draft& d, const std::string& default_wallet_uuid, c
 // «категория?», «кошелёк?».
 std::string summary(const drafts::Draft& d, const std::string& today, const std::string& yesterday);
 
+// "2026-09-28 12:00:00" → «сегодня», «вчера», «24.09», «15.03.2025»: дата
+// операции в карточке (то же для долговых операций, debts.cpp).
+std::string format_date(const std::string& datetime, const std::string& today, const std::string& yesterday);
+
 // Страниц во «всех категориях», минимум 1.
 int page_count(const drafts::Draft& d);
 

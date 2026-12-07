@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "card.hpp"
+#include "expense/text.hpp"
 #include "test_framework.hpp"
 #include "util/metrics.hpp"
 #include "util/uuid.hpp"
@@ -828,9 +829,12 @@ TEST(wallets_takes_token_and_lists_balances) {
     CHECK_EQ(h.auth.token_calls[0], kUser);
     // Оба запроса — с полученным токеном; баланс «на завтра» в поясе
     // пользователя (21.09 → date=2026-09-22), eq — валюта кошелька по умолчанию.
-    REQUIRE(h.reports.calls.size() == 2u);
+    // Третий — необязательная строка долгов (change telegram-debts); маршрута
+    // у фейка нет, отчёт «упал», кошельки от этого не страдают.
+    REQUIRE(h.reports.calls.size() == 3u);
     CHECK_EQ(h.reports.calls[1].second, std::string("access-1"));
     CHECK_EQ(h.reports.calls[1].first, std::string("/api/reports/balance?date=2026-09-22&eq_currency=USD"));
+    CHECK_EQ(h.reports.calls[2].first, std::string("/api/reports/debts?from=2026-09-21T00:00:00&to=2026-09-21T23:59:59&eq_currency=USD"));
 
     std::string out = h.last_reply();
     CHECK(out.find("• Тинькофф — 12\xE2\x80\xAF" "345,60\xC2\xA0₽") != std::string::npos);
@@ -1945,8 +1949,8 @@ TEST(menu_commands_match_help_and_api_limits) {
         for (const auto& c : cmds) out += (out.empty() ? "" : ",") + c.command;
         return out;
     };
-    CHECK_EQ(names(bot::menu_commands(false)), std::string("wallets,last,categories,default,tz,help,unlink"));
-    CHECK_EQ(names(bot::menu_commands(true)), std::string("wallets,last,categories,ai,new,default,tz,help,unlink"));
+    CHECK_EQ(names(bot::menu_commands(false)), std::string("wallets,last,categories,debts,lend,borrow,repay,default,tz,help,unlink"));
+    CHECK_EQ(names(bot::menu_commands(true)), std::string("wallets,last,categories,debts,lend,borrow,repay,ai,new,default,tz,help,unlink"));
 
     // Каждая команда меню есть в /help (с ИИ — в строках команд ИИ) и
     // проходит лимиты Bot API: [a-z0-9_]{1,32}, описание 1..256.
@@ -2126,4 +2130,514 @@ TEST(chat_thinking_dots_run_while_waiting) {
     h.ai.job_next = job(ai::JobResult::Status::Done, chat_answer("1000.00 EUR."));
     h.bot->ai_tick();
     CHECK_EQ(h.tg.edits.back().text, std::string("1000.00 EUR.\n\n— LM Studio"));
+}
+
+// ---- Долги (change telegram-debts): /debts, /lend, /borrow, /repay ----
+
+namespace {
+
+json debt_wallet(const std::string& uuid, const std::string& name, const std::string& iso, const std::string& symbol,
+                 const std::string& counterparty) {
+    return {{"uuid", uuid},       {"name", name},      {"kind", "wallet"},      {"system_kind", 0},
+            {"is_archived", false}, {"icon_sha256", ""}, {"currency_uuid", "c-" + iso}, {"iso_code", iso},
+            {"symbol", symbol},   {"precision", "2"},  {"counterparty_uuid", counterparty}};
+}
+
+// Кошельки и категории + долговые кошельки пяти контрагентов.
+json accounts_with_debts() {
+    json a = accounts_json();
+    for (const auto& w : {debt_wallet("d-1", "Вася · USD", "USD", "$", "cp-1"),
+                          debt_wallet("d-2", "Вася · RUB", "RUB", "₽", "cp-1"),
+                          debt_wallet("d-3", "Пётр · RUB", "RUB", "₽", "cp-2"),
+                          debt_wallet("d-4", "Пётр · RUB · 2", "RUB", "₽", "cp-2"),
+                          debt_wallet("d-5", "Анна · USD", "USD", "$", "cp-3"),
+                          debt_wallet("d-6", "Зоя · USD", "USD", "$", "cp-4")}) {
+        a["accounts"].push_back(w);
+    }
+    return a;
+}
+
+json debt_row(const std::string& uuid, const std::string& name, const std::string& symbol, const std::string& balance,
+              const std::string& due = "") {
+    return {{"account_uuid", uuid},    {"account_name", name},   {"is_archived", false},
+            {"currency_uuid", "c-x"},  {"symbol", symbol},       {"precision", "2"},
+            {"due_date", due.empty() ? json(nullptr) : json(due)}, {"comment", ""},
+            {"balance_from", "0"},     {"inflow", "0"},          {"outflow", "0"},
+            {"balance_to", balance},   {"balance_to_eq", nullptr}, {"inflow_eq", nullptr},
+            {"outflow_eq", nullptr}};
+}
+
+json debt_cp(const std::string& uuid, const std::string& name, std::vector<json> rows) {
+    return {{"counterparty_uuid", uuid}, {"name", name}, {"is_archived", false},
+            {"balance_eq", nullptr},     {"incomplete", false}, {"accounts", rows}};
+}
+
+json debts_report(std::vector<json> cps, bool incomplete = false) {
+    return {{"counterparties", cps}, {"receivable_eq", "1000"}, {"payable_eq", "200"},
+            {"balance_eq", "800"},   {"incomplete", incomplete}, {"eq_currency_uuid", "c-rub"}};
+}
+
+// Вася: «USD» +100 до 31.12.2026 и «RUB» −200; Пётр: два займа в рублях;
+// Анна: заём только в долларах; Зоя: закрытый заём.
+json sample_debts_report() {
+    return debts_report({
+        debt_cp("cp-1", "Вася", {debt_row("d-1", "Вася · USD", "$", "100.00", "2026-12-31"),
+                                 debt_row("d-2", "Вася · RUB", "₽", "-200.00")}),
+        debt_cp("cp-2", "Пётр", {debt_row("d-3", "Пётр · RUB", "₽", "10.00", "2027-01-15"),
+                                 debt_row("d-4", "Пётр · RUB · 2", "₽", "20.00")}),
+        debt_cp("cp-3", "Анна", {debt_row("d-5", "Анна · USD", "$", "50.00")}),
+        debt_cp("cp-4", "Зоя", {debt_row("d-6", "Зоя · USD", "$", "0.00")}),
+    });
+}
+
+std::string rub(const std::string& amount) { return text::format_amount(amount, "2", "₽"); }
+std::string usd(const std::string& amount) { return text::format_amount(amount, "2", "$"); }
+
+// Связанный чат, кошелёк по умолчанию «Тинькофф» (RUB), отчёты в маршрутах.
+struct DebtHarness : Harness {
+    DebtHarness() {
+        link("w-1");
+        reports.routes = {{"/api/reports/accounts", accounts_with_debts()},
+                          {"/api/reports/debts", sample_debts_report()}};
+        wallet.next = push_result(wallet::PushResult::Status::Ok);
+    }
+    void set_debts(const json& report) {
+        for (auto& r : reports.routes) {
+            if (r.first == "/api/reports/debts") r.second = report;
+        }
+    }
+};
+
+} // namespace
+
+TEST(debts_command_lists_blocks_and_totals) {
+    DebtHarness h;
+    h.bot->handle(private_message("/debts"));
+    const std::string out = h.last_reply();
+    CHECK(out.find("Долги:") == 0u);
+    CHECK(contains(out, "Вася\n• Вася · USD: " + usd("100") + " — мне должны, до 31.12.2026"));
+    CHECK(contains(out, "• Вася · RUB: " + rub("200") + " — я должен"));
+    CHECK(contains(out, "Пётр\n• Пётр · RUB: " + rub("10") + " — мне должны, до 15.01.2027"));
+    CHECK(contains(out, "• Пётр · RUB · 2: " + rub("20") + " — мне должны")); // два займа — отдельными строками
+    CHECK(out.find("Зоя") == std::string::npos);                             // закрытый заём не показывается
+    CHECK(contains(out, "Мне должны: " + rub("1000") + " · Я должен: " + rub("200")));
+    // Сегодня в поясе пользователя, конец дня включительно, эквивалент — рубли (кошелёк по умолчанию).
+    CHECK_EQ(count_calls(h.reports,
+                         "/api/reports/debts?from=2026-09-21T00:00:00&to=2026-09-21T23:59:59&eq_currency=RUB"),
+             1u);
+    CHECK(h.wallet.calls.empty());
+}
+
+TEST(debts_command_empty_and_incomplete) {
+    DebtHarness h;
+    h.set_debts(debts_report({debt_cp("cp-4", "Зоя", {debt_row("d-6", "Зоя · USD", "$", "0.00")})}));
+    h.bot->handle(private_message("/debts"));
+    CHECK_EQ(h.last_reply(), std::string("Долгов нет."));
+
+    h.set_debts(debts_report({debt_cp("cp-3", "Анна", {debt_row("d-5", "Анна · USD", "$", "50.00")})}, true));
+    h.bot->handle(private_message("/debts"));
+    CHECK(contains(h.last_reply(), "(без учёта кошельков без курса)"));
+}
+
+TEST(debts_command_filters_by_counterparty_name) {
+    DebtHarness h;
+    h.bot->handle(private_message("/debts ПЁТ"));
+    CHECK(contains(h.last_reply(), "Пётр\n• Пётр · RUB"));
+    CHECK(h.last_reply().find("Вася") == std::string::npos);
+    CHECK(h.last_reply().find("Мне должны:") == std::string::npos); // итоги — только у общего списка
+
+    h.bot->handle(private_message("/debts зоя"));
+    CHECK_EQ(h.last_reply(), std::string("У «Зоя» долгов нет."));
+
+    h.bot->handle(private_message("/debts коля"));
+    CHECK(contains(h.last_reply(), "Не знаю контрагента «коля»."));
+    CHECK(contains(h.last_reply(), "Вася, Пётр, Анна")); // у кого есть долги
+
+    // Неоднозначный префикс: два контрагента на «а»/«п» — берём «А» с Анной и Агатой.
+    json r = sample_debts_report();
+    r["counterparties"].push_back(debt_cp("cp-9", "Агата", {debt_row("d-9", "Агата · USD", "$", "5.00")}));
+    h.set_debts(r);
+    h.bot->handle(private_message("/debts а"));
+    CHECK(contains(h.last_reply(), "Подходит несколько контрагентов, уточните:"));
+    CHECK(contains(h.last_reply(), "• Анна"));
+    CHECK(contains(h.last_reply(), "• Агата"));
+}
+
+TEST(debts_command_service_failures_and_not_linked) {
+    Harness unlinked;
+    unlinked.bot->handle(private_message("/debts"));
+    CHECK_EQ(unlinked.last_reply(), std::string(bot::texts::kNotLinked));
+    CHECK(unlinked.reports.calls.empty());
+
+    DebtHarness h;
+    h.reports.routes = {{"/api/reports/accounts", accounts_with_debts()}}; // /debts — 500 «нет маршрута»
+    h.bot->handle(private_message("/debts"));
+    CHECK_EQ(h.last_reply(), std::string(bot::texts::kUnavailable));
+
+    // 401 на токен из кеша — один повтор с новым (общий путь report_get).
+    DebtHarness retry;
+    retry.reports.unauthorized_tokens = {"access-1"};
+    retry.bot->handle(private_message("/debts"));
+    CHECK(contains(retry.last_reply(), "Долги:"));
+    CHECK_EQ(retry.auth.token_calls.size(), 2u);
+}
+
+TEST(wallets_shows_debts_line_and_hides_debt_wallets) {
+    DebtHarness h;
+    h.reports.routes.insert(h.reports.routes.begin(),
+                            {"/api/reports/balance", json::parse(R"({"accounts": [], "total_eq": "0"})")});
+    h.bot->handle(private_message("/wallets"));
+    const std::string out = h.last_reply();
+    CHECK(contains(out, "Долги: мне должны " + rub("1000") + " · я должен " + rub("200") + " — /debts"));
+    CHECK(out.find("Вася") == std::string::npos); // долговые кошельки не перечисляются
+    CHECK(out.find("Пётр") == std::string::npos);
+
+    h.set_debts(debts_report({}));
+    h.bot->handle(private_message("/wallets"));
+    CHECK(h.last_reply().find("Долги:") == std::string::npos);
+}
+
+TEST(debt_wallets_are_not_expense_wallets) {
+    DebtHarness h;
+    h.bot->handle(expense_message("100 кафе @вася", 60));
+    // «@вася» — неизвестный кошелёк: кнопки только с обычными кошельками.
+    REQUIRE(!h.tg.keyboards.empty());
+    const std::string b = buttons(h.tg.keyboards.back());
+    CHECK(contains(b, "Тинькофф"));
+    CHECK(b.find("Вася") == std::string::npos);
+}
+
+TEST(debt_help_and_usage_without_services) {
+    DebtHarness h;
+    h.bot->handle(private_message("/help"));
+    CHECK(contains(h.last_reply(), "/debts [имя]"));
+    CHECK(contains(h.last_reply(), "/lend <кому> <сумма>"));
+    CHECK(contains(h.last_reply(), "/borrow <у кого> <сумма>"));
+    CHECK(contains(h.last_reply(), "/repay <кто> <сумма>"));
+
+    h.bot->handle(private_message("/lend Вася"));
+    CHECK_EQ(h.last_reply(), std::string("Использование: /lend <кому> <сумма> [валюта] [@кошелёк] [дата] [// комментарий]"));
+    h.bot->handle(private_message("/borrow"));
+    CHECK(contains(h.last_reply(), "Использование: /borrow <у кого> <сумма>"));
+    h.bot->handle(private_message("/repay 500"));
+    CHECK(contains(h.last_reply(), "Использование: /repay <кто> <сумма>"));
+    CHECK(h.reports.calls.empty()); // без обращений к сервисам
+    CHECK(h.auth.token_calls.empty());
+    CHECK(h.wallet.calls.empty());
+}
+
+TEST(debt_commands_need_a_linked_chat) {
+    Harness h;
+    h.bot->handle(private_message("/lend Вася 100"));
+    CHECK_EQ(h.last_reply(), std::string(bot::texts::kNotLinked));
+    h.bot->handle(private_message("/repay Вася 100"));
+    CHECK_EQ(h.last_reply(), std::string(bot::texts::kNotLinked));
+    CHECK(h.reports.calls.empty());
+    CHECK(h.wallet.calls.empty());
+}
+
+TEST(lend_card_save_writes_transfer_into_debt_wallet) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Вася 5000 usd @revolut вчера // на такси", 70));
+    // Карточка сразу: заём один в долларах, кошелёк назван.
+    CHECK(contains(h.last_reply(), "Понял так: Дал: Вася · USD, " + usd("5000") + ", из «Revolut», вчера — на такси"));
+    REQUIRE(!h.tg.keyboards.empty());
+    CHECK(contains(buttons(h.tg.keyboards.back()), "✓ Записать=dt:70:ok"));
+    CHECK(h.wallet.calls.empty()); // записывается только после «✓ Записать»
+
+    h.bot->handle(press("dt:70:ok"));
+    REQUIRE(h.wallet.calls.size() == 1u);
+    const wallet::Expense& e = h.wallet.calls[0].first;
+    CHECK_EQ(e.wallet_uuid, std::string("w-2"));   // acc_fr: кошелёк пользователя
+    CHECK_EQ(e.category_uuid, std::string("d-1")); // acc_to: долговой кошелёк
+    CHECK_EQ(e.amount, std::string("5000"));
+    CHECK_EQ(e.comment, std::string("на такси"));
+    CHECK(contains(e.date, "2026-09-20 12:00:00"));
+    CHECK(uuidgen::looks_valid(e.batch_id));
+    CHECK(uuidgen::looks_valid(e.op_uuid));
+
+    const std::string done = h.tg.edits.back().text;
+    CHECK(contains(done, "✓ Записано: дал Вася · USD " + usd("5000") + "."));
+    CHECK(contains(done, "Остаток: "));
+    CHECK(contains(done, "— мне должны"));
+    CHECK(h.tg.edits.back().keyboard.empty());
+    CHECK_EQ(h.tg.answers.back().text, std::string("Записано."));
+
+    // Повторный клик — «уже записано», без второго push.
+    h.bot->handle(press("dt:70:ok"));
+    CHECK_EQ(h.wallet.calls.size(), 1u);
+    CHECK_EQ(h.tg.answers.back().text, std::string("Уже записано."));
+    CHECK(contains(metrics::render(), "tg_debt_push_total{result=\"saved\"}"));
+}
+
+TEST(borrow_goes_from_debt_wallet_to_user_wallet) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/borrow Анна 300 @revolut", 71));
+    CHECK(contains(h.last_reply(), "Понял так: Взял: Анна · USD, " + usd("300") + ", на «Revolut», сегодня"));
+    h.bot->handle(press("dt:71:ok"));
+    REQUIRE(h.wallet.calls.size() == 1u);
+    CHECK_EQ(h.wallet.calls[0].first.wallet_uuid, std::string("d-5")); // из долгового кошелька
+    CHECK_EQ(h.wallet.calls[0].first.category_uuid, std::string("w-2"));
+    CHECK(contains(h.tg.edits.back().text, "✓ Записано: взял Анна · USD " + usd("300") + "."));
+}
+
+TEST(repay_direction_follows_balance_sign) {
+    DebtHarness h;
+    // Анна должна мне (+50): вернули — из долгового кошелька в мой.
+    h.bot->handle(expense_message("/repay Анна 20 @revolut", 72));
+    CHECK(contains(h.last_reply(), "Вернули: Анна · USD, " + usd("20") + ", на «Revolut»"));
+    h.bot->handle(press("dt:72:ok"));
+    REQUIRE(h.wallet.calls.size() == 1u);
+    CHECK_EQ(h.wallet.calls[0].first.wallet_uuid, std::string("d-5"));
+    CHECK_EQ(h.wallet.calls[0].first.category_uuid, std::string("w-2"));
+
+    // Я должен Васе (−200 в рублях): возвращаю — из моего кошелька в долговой.
+    h.bot->handle(expense_message("/repay Вася 40 руб", 73));
+    CHECK(contains(h.last_reply(), "Вернул: Вася · RUB, " + rub("40") + ", из «Тинькофф»"));
+    h.bot->handle(press("dt:73:ok", 101));
+    REQUIRE(h.wallet.calls.size() == 2u);
+    CHECK_EQ(h.wallet.calls[1].first.wallet_uuid, std::string("w-1"));
+    CHECK_EQ(h.wallet.calls[1].first.category_uuid, std::string("d-2"));
+}
+
+TEST(repay_zero_balance_refuses) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/repay Зоя 10 @revolut", 74));
+    CHECK_EQ(h.last_reply(),
+             std::string("Долга перед «Зоя» нет — вернуть нечего. Для нового займа используйте /lend или /borrow."));
+    CHECK(h.wallet.calls.empty());
+    // Ни карточки, ни черновика: кнопки отвечают «устарело».
+    h.bot->handle(press("dt:74:ok"));
+    CHECK(h.wallet.calls.empty());
+}
+
+TEST(lend_without_loan_or_counterparty_tells_where_to_create) {
+    DebtHarness h;
+    h.bot->handle(private_message("/lend Вася 10 евро"));
+    CHECK_EQ(h.last_reply(), std::string("У «Вася» нет займа в EUR. Заведите его в приложении: Кошельки → Новый заём — и повторите команду."));
+
+    h.bot->handle(private_message("/lend Коля 100"));
+    CHECK(contains(h.last_reply(), "Не знаю контрагента «Коля»."));
+    CHECK(contains(h.last_reply(), "Вася, Пётр, Анна"));
+    CHECK(h.wallet.calls.empty());
+}
+
+TEST(lend_two_loans_in_one_currency_asks_which) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Пётр 500", 75));
+    CHECK(contains(h.last_reply(), "Какой заём у «Пётр»?"));
+    const std::string b = buttons(h.tg.keyboards.back());
+    CHECK(contains(b, "Пётр · RUB (" + rub("10") + ", до 15.01.2027)=dt:75:l:0"));
+    CHECK(contains(b, "Пётр · RUB · 2 (" + rub("20") + ")=dt:75:l:1"));
+    CHECK(h.wallet.calls.empty());
+
+    // Выбор второго займа — карточка с ним, потом запись в него.
+    h.bot->handle(press("dt:75:l:1"));
+    CHECK(contains(h.tg.edits.back().text, "Понял так: Дал: Пётр · RUB · 2, " + rub("500") + ", из «Тинькофф»"));
+    h.bot->handle(press("dt:75:ok"));
+    REQUIRE(h.wallet.calls.size() == 1u);
+    CHECK_EQ(h.wallet.calls[0].first.category_uuid, std::string("d-4"));
+
+    // Индекс, которого не предлагали (чужой заём), не принимается.
+    DebtHarness h2;
+    h2.bot->handle(expense_message("/lend Пётр 500", 76));
+    h2.bot->handle(press("dt:76:l:2")); // индекса 2 у Петра нет (два займа)
+    CHECK(h2.tg.edits.empty());
+    h2.bot->handle(press("dt:76:l:99"));
+    CHECK(h2.tg.edits.empty());
+    CHECK(h2.wallet.calls.empty());
+}
+
+TEST(lend_other_currency_loan_asks_for_wallet_in_loan_currency) {
+    DebtHarness h;
+    // Кошелёк по умолчанию — рубли, заём Анны — доллары: «Revolut» — только по выбору.
+    h.bot->handle(expense_message("/lend Анна 100", 77));
+    CHECK(contains(h.last_reply(), "Заём «Анна · USD» — в USD"));
+    CHECK(contains(h.last_reply(), "Конвертации нет"));
+    const std::string b = buttons(h.tg.keyboards.back());
+    CHECK(contains(b, "Revolut · $=dt:77:w:1"));
+    CHECK(b.find("Тинькофф") == std::string::npos);
+    CHECK(h.wallet.calls.empty());
+
+    h.bot->handle(press("dt:77:w:1"));
+    CHECK(contains(h.tg.edits.back().text, "Дал: Анна · USD, " + usd("100") + ", из «Revolut»"));
+    h.bot->handle(press("dt:77:ok"));
+    REQUIRE(h.wallet.calls.size() == 1u);
+    CHECK_EQ(h.wallet.calls[0].first.wallet_uuid, std::string("w-2"));
+    CHECK_EQ(h.wallet.calls[0].first.category_uuid, std::string("d-5"));
+
+    // Рублёвый кошелёк не предлагался — нажать его нельзя.
+    DebtHarness h2;
+    h2.bot->handle(expense_message("/lend Анна 100", 78));
+    h2.bot->handle(press("dt:78:w:0"));
+    CHECK(h2.tg.edits.empty());
+    CHECK(h2.wallet.calls.empty());
+}
+
+TEST(debt_card_can_change_wallet_within_loan_currency) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Вася 10 usd @revolut", 79));
+    h.bot->handle(press("dt:79:we"));
+    CHECK(contains(h.tg.edits.back().text, "Какой кошелёк?"));
+    CHECK(contains(buttons(h.tg.edits.back().keyboard), "Revolut · $=dt:79:w:1"));
+    CHECK(buttons(h.tg.edits.back().keyboard).find("Тинькофф") == std::string::npos);
+}
+
+TEST(debt_cancel_drops_draft) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Вася 10 usd @revolut", 80));
+    h.bot->handle(press("dt:80:x"));
+    CHECK(contains(h.tg.edits.back().text, "✕ Не записано: Дал: Вася · USD"));
+    CHECK(h.tg.edits.back().keyboard.empty());
+    h.bot->handle(press("dt:80:ok"));
+    CHECK(h.wallet.calls.empty());
+    CHECK_EQ(h.tg.answers.back().text, std::string(bot::texts::kDraftStale));
+}
+
+TEST(debt_buttons_are_separate_from_expense_buttons_and_owner_bound) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Вася 10 usd @revolut", 81));
+    const std::size_t edits = h.tg.edits.size();
+    // Кнопка траты на долговом черновике — молча мимо.
+    h.bot->handle(press("81:ok"));
+    CHECK(h.wallet.calls.empty());
+    CHECK_EQ(h.tg.edits.size(), edits);
+    // Чужой пользователь с чужим черновиком.
+    h.bot->handle(press("dt:81:ok", 100, 777));
+    CHECK(h.wallet.calls.empty());
+    // Кнопка долга на черновике траты — тоже мимо.
+    h.bot->handle(expense_message("350 продукты", 82));
+    h.bot->handle(press("dt:82:ok", 101));
+    CHECK(h.wallet.calls.empty());
+    // Мусор.
+    h.bot->handle(press("dt:81:zz"));
+    h.bot->handle(press("dt:ab:ok"));
+    CHECK(h.wallet.calls.empty());
+}
+
+TEST(debt_save_rechecks_loan_before_writing) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Анна 100 usd @revolut", 83));
+    // Между черновиком и «✓» заём Анны архивировали: из отчёта и справочника он пропал.
+    json acc = accounts_with_debts();
+    json filtered = json::object();
+    filtered["accounts"] = json::array();
+    for (const auto& a : acc["accounts"]) {
+        if (a["uuid"] != "d-5") filtered["accounts"].push_back(a);
+    }
+    h.reports.routes = {{"/api/reports/accounts", filtered},
+                        {"/api/reports/debts", debts_report({debt_cp("cp-3", "Анна", {})})}};
+    h.bot->handle(press("dt:83:ok"));
+    CHECK(h.wallet.calls.empty());
+    CHECK(contains(h.tg.edits.back().text, "✕ Не записано"));
+    CHECK(contains(h.tg.edits.back().text, "заём архивировали или удалили"));
+}
+
+TEST(debt_save_offers_other_loan_when_chosen_one_is_gone) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Вася 100 @revolut", 85)); // валюта не названа — из кошелька (USD)
+    // Заём «Вася · USD» убрали, остался «Вася · RUB» — выбор заново, без записи.
+    h.set_debts(debts_report({debt_cp("cp-1", "Вася", {debt_row("d-2", "Вася · RUB", "₽", "-200.00")})}));
+    h.bot->handle(press("dt:85:ok"));
+    CHECK(h.wallet.calls.empty());
+    CHECK(contains(h.tg.answers.back().text, "Заём архивировали или удалили"));
+    CHECK(h.tg.answers.back().alert);
+    // Новый заём в рублях, а «Revolut» — в долларах: кошелёк просят выбрать заново.
+    CHECK(contains(h.tg.edits.back().text, "Заём «Вася · RUB» — в RUB"));
+}
+
+TEST(debt_save_repay_after_balance_closed_does_not_write) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/repay Анна 20 @revolut", 86));
+    // На телефоне остаток погасили.
+    h.set_debts(debts_report({debt_cp("cp-3", "Анна", {debt_row("d-5", "Анна · USD", "$", "0.00")})}));
+    h.bot->handle(press("dt:86:ok"));
+    CHECK(h.wallet.calls.empty());
+    CHECK(contains(h.tg.edits.back().text, "Долг уже закрыт — вернуть нечего."));
+    CHECK(contains(h.tg.answers.back().text, "Долг уже закрыт — вернуть нечего."));
+}
+
+TEST(debt_save_repay_after_sign_flipped_recalculates_direction) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/repay Анна 20 @revolut", 87));
+    CHECK(contains(h.last_reply(), "Вернули: Анна"));
+    // Остаток стал отрицательным (я теперь должен Анне) — направление другое, пишем только после нового «✓».
+    h.set_debts(debts_report({debt_cp("cp-3", "Анна", {debt_row("d-5", "Анна · USD", "$", "-10.00")})}));
+    h.bot->handle(press("dt:87:ok"));
+    CHECK(h.wallet.calls.empty());
+    CHECK(contains(h.tg.edits.back().text, "Вернул: Анна · USD"));
+    CHECK(contains(h.tg.answers.back().text, "Остаток изменился"));
+    h.bot->handle(press("dt:87:ok"));
+    REQUIRE(h.wallet.calls.size() == 1u);
+    CHECK_EQ(h.wallet.calls[0].first.wallet_uuid, std::string("w-2"));
+    CHECK_EQ(h.wallet.calls[0].first.category_uuid, std::string("d-5"));
+}
+
+TEST(debt_save_unavailable_retries_same_batch_without_recheck) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Вася 100 usd @revolut", 88));
+    h.wallet.next = push_result(wallet::PushResult::Status::Unavailable);
+    h.bot->handle(press("dt:88:ok"));
+    REQUIRE(h.wallet.calls.size() == 1u);
+    CHECK(contains(h.tg.edits.back().text, "возможно, операция уже записана"));
+    CHECK(contains(buttons(h.tg.edits.back().keyboard), "✓ Проверить ещё раз=dt:88:ok"));
+    // Правка закрыта до проверки.
+    h.bot->handle(press("dt:88:we"));
+    CHECK(contains(h.tg.answers.back().text, "Сначала проверьте"));
+
+    // Повтор — тем же батчем и той же операцией; справочники заново не сверяются.
+    std::size_t debts_calls = count_calls(h.reports, "/api/reports/debts");
+    h.wallet.next = push_result(wallet::PushResult::Status::Ok);
+    h.bot->handle(press("dt:88:ok"));
+    REQUIRE(h.wallet.calls.size() == 2u);
+    CHECK_EQ(h.wallet.calls[1].first.batch_id, h.wallet.calls[0].first.batch_id);
+    CHECK_EQ(h.wallet.calls[1].first.op_uuid, h.wallet.calls[0].first.op_uuid);
+    CHECK(contains(h.tg.edits.back().text, "✓ Записано: дал Вася · USD"));
+    CHECK_EQ(count_calls(h.reports, "/api/reports/debts"), debts_calls + 1u); // только остаток после записи
+}
+
+TEST(debt_batch_differs_from_expense_batch_of_same_update) {
+    DebtHarness h;
+    h.bot->handle(expense_message("/lend Вася 100 usd @revolut", 89));
+    h.bot->handle(press("dt:89:ok"));
+    h.bot->handle(expense_message("350 продукты", 89)); // тот же update_id — другое пространство имён
+    h.bot->handle(press("89:ok", 101));
+    REQUIRE(h.wallet.calls.size() == 2u);
+    CHECK(h.wallet.calls[0].first.batch_id != h.wallet.calls[1].first.batch_id);
+    CHECK(h.wallet.calls[0].first.op_uuid != h.wallet.calls[1].first.op_uuid);
+}
+
+TEST(debt_save_reader_and_rejected_give_up) {
+    DebtHarness reader;
+    reader.bot->handle(expense_message("/lend Вася 100 usd @revolut", 90));
+    reader.wallet.next = push_result(wallet::PushResult::Status::Reader);
+    reader.bot->handle(press("dt:90:ok"));
+    CHECK(contains(reader.tg.edits.back().text, "роль «читатель»"));
+    reader.bot->handle(press("dt:90:ok"));
+    CHECK_EQ(reader.wallet.calls.size(), 1u); // черновик выброшен
+
+    DebtHarness rejected;
+    rejected.bot->handle(expense_message("/lend Вася 100 usd @revolut", 91));
+    rejected.wallet.next = push_result(wallet::PushResult::Status::Rejected);
+    rejected.bot->handle(press("dt:91:ok"));
+    CHECK(contains(rejected.tg.edits.back().text, "ошибка сервиса, внесите операцию в приложении"));
+
+    DebtHarness missing;
+    missing.bot->handle(expense_message("/lend Вася 100 usd @revolut", 92));
+    missing.wallet.next = push_result(wallet::PushResult::Status::MissingReference);
+    missing.bot->handle(press("dt:92:ok"));
+    CHECK(contains(missing.tg.edits.back().text, "удалили в приложении"));
+}
+
+TEST(debt_command_errors_use_expense_texts) {
+    DebtHarness h;
+    h.bot->handle(private_message("/lend Вася 100 31.02"));
+    CHECK(!h.last_reply().empty());
+    CHECK(h.last_reply() != std::string("Использование: /lend <кому> <сумма> [валюта] [@кошелёк] [дата] [// комментарий]"));
+    h.bot->handle(private_message("/lend Вася 0"));
+    CHECK(h.wallet.calls.empty());
+
+    // Знаков после запятой больше, чем у рубля.
+    h.bot->handle(private_message("/lend Пётр 1,005 @наличные"));
+    CHECK(h.wallet.calls.empty());
 }
