@@ -116,4 +116,69 @@ std::optional<AiAction> parse_ai(const std::string& data) {
     return std::nullopt;
 }
 
+namespace {
+
+constexpr const char* kDebtPrefix = "dt:";
+
+struct DebtSpec {
+    DebtKind kind;
+    const char* code;
+    bool has_number;
+};
+constexpr DebtSpec kDebtSpecs[] = {
+    {DebtKind::PickLoan, "l", true},
+    {DebtKind::PickWallet, "w", true},
+    {DebtKind::EditWallet, "we", false},
+    {DebtKind::Cancel, "x", false},
+    {DebtKind::Save, "ok", false},
+};
+
+const DebtSpec& debt_spec_of(DebtKind kind) {
+    for (const auto& s : kDebtSpecs) {
+        if (s.kind == kind) return s;
+    }
+    return kDebtSpecs[0];
+}
+
+} // namespace
+
+bool is_debt(const std::string& data) { return data.compare(0, 3, kDebtPrefix) == 0; }
+
+const char* debt_kind_name(DebtKind kind) { return debt_spec_of(kind).code; }
+
+std::string make_debt(const std::string& draft_id, DebtKind kind, int number) {
+    const DebtSpec& s = debt_spec_of(kind);
+    std::string out = std::string(kDebtPrefix) + draft_id + ":" + s.code;
+    if (s.has_number) out += ":" + std::to_string(number);
+    return out;
+}
+
+std::optional<DebtAction> parse_debt(const std::string& data) {
+    if (!is_debt(data)) return std::nullopt;
+    std::string rest = data.substr(3);
+    std::size_t first = rest.find(':');
+    if (first == std::string::npos) return std::nullopt;
+    std::string id = rest.substr(0, first);
+    if (!digits(id, 20)) return std::nullopt;
+
+    std::size_t second = rest.find(':', first + 1);
+    std::string code = rest.substr(first + 1, second == std::string::npos ? std::string::npos : second - first - 1);
+    std::string number = second == std::string::npos ? std::string{} : rest.substr(second + 1);
+
+    for (const auto& s : kDebtSpecs) {
+        if (code != s.code) continue;
+        DebtAction a;
+        a.draft_id = id;
+        a.kind = s.kind;
+        if (s.has_number) {
+            if (!digits(number, 3)) return std::nullopt;
+            a.number = std::stoi(number);
+        } else if (second != std::string::npos) {
+            return std::nullopt;
+        }
+        return a;
+    }
+    return std::nullopt;
+}
+
 } // namespace callback

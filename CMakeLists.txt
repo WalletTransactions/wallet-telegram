@@ -63,6 +63,7 @@ add_library(wallet_telegram_core STATIC
     src/callback.cpp
     src/chat_routing.cpp
     src/card.cpp
+    src/debts.cpp
     src/drafts.cpp
     src/telegram_client.cpp
     src/ai_client.cpp

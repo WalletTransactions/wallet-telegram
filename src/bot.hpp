@@ -21,6 +21,7 @@
 
 #include "ai_client.hpp"
 #include "auth_client.hpp"
+#include "debts.hpp"
 #include "drafts.hpp"
 #include "link_repo.hpp"
 #include "nlohmann/json.hpp"
@@ -104,6 +105,25 @@ private:
     void handle_tz(const telegram::Update& update, const links::Link& link, const std::string& args);
     void handle_unlink(const telegram::Update& update, const links::Link& link);
     void handle_expense(const telegram::Update& update, const links::Link& link);
+
+    // Долги (change telegram-debts). /debts [имя] — чтение отчёта; /lend,
+    // /borrow, /repay — разбор, выбор займа и кошелька, черновик с «✓ Записать».
+    void handle_debts(const telegram::Update& update, const links::Link& link, const std::string& args);
+    void handle_debt_command(const telegram::Update& update, const links::Link& link, debts::Kind kind,
+                             const std::string& args);
+    // Нажатие кнопки "dt:…": те же проверки, что у кнопок траты, свой черновик.
+    void handle_debt_callback(const telegram::Update& update);
+    // «✓ Записать» долговой операции: сверка займа и кошелька со свежими
+    // данными, push, правка сообщения по исходу. Может удалить черновик.
+    struct SaveReply;
+    SaveReply save_debt(const telegram::Update& update, const links::Link& link, drafts::Draft& d,
+                        std::int64_t message_id, const std::string& today, const std::string& yesterday);
+    // Отчёт «Долги» на сегодня в поясе пользователя (as_of — «YYYY-MM-DD»).
+    static std::string debts_path(const std::string& today, const std::string& eq_currency);
+    static debts::Eq eq_format(const std::vector<resolver::Wallet>& wallets, const std::string& iso);
+    // Как report_get, но молча: ошибка — nullopt, без сообщений пользователю
+    // (строка долгов в /wallets и остаток после записи — необязательные).
+    std::optional<nlohmann::json> report_try(const links::Link& link, const std::string& path_and_query);
 
     // Что показать, если ИИ не помог (недоступен, не нашёл трату, ответ не
     // прошёл проверки, не успел): ровно то, что бот ответил бы без ИИ.
@@ -239,6 +259,8 @@ private:
     // Сбрасывается /wallets и /categories (они читают fresh), /start, /unlink.
     struct CachedAccounts {
         resolver::Accounts accounts;
+        // Долговые кошельки того же ответа (design D1): resolver их отбрасывает.
+        std::vector<debts::AccountRef> debt_accounts;
         std::time_t fetched_at = 0;
     };
     std::unordered_map<std::int64_t, CachedAccounts> accounts_cache_;

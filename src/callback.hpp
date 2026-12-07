@@ -55,4 +55,26 @@ std::string make_ai(AiKind kind, const std::string& provider = {});
 std::optional<AiAction> parse_ai(const std::string& data);
 const char* ai_kind_name(AiKind kind);
 
+// Кнопки долговых черновиков (change telegram-debts) — префикс "dt:":
+//
+//   dt:<id>:l:<i>   выбран заём Data::loans[i]
+//   dt:<id>:w:<i>   выбран кошелёк Data::wallets[i]
+//   dt:<id>:we      «Кошелёк…» на карточке
+//   dt:<id>:x       «✕» — черновик выброшен
+//   dt:<id>:ok      «✓ Записать» / «✓ Проверить ещё раз»
+//
+// Свой префикс, чтобы кнопки трат и долгов не пересекались.
+enum class DebtKind { PickLoan, PickWallet, EditWallet, Cancel, Save };
+
+struct DebtAction {
+    std::string draft_id; // только цифры, 1..20
+    DebtKind kind = DebtKind::Cancel;
+    int number = 0; // индекс, 0..999; у действий без числа — 0
+};
+
+bool is_debt(const std::string& data); // начинается с "dt:"
+std::string make_debt(const std::string& draft_id, DebtKind kind, int number = 0);
+std::optional<DebtAction> parse_debt(const std::string& data);
+const char* debt_kind_name(DebtKind kind);
+
 } // namespace callback

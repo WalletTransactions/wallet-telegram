@@ -33,6 +33,10 @@ const char* const kHelp =
     "/wallets — кошельки и балансы\n"
     "/categories — категории\n"
     "/last [N] — последние операции (по умолчанию 10)\n"
+    "/debts [имя] — кто кому должен\n"
+    "/lend <кому> <сумма> [валюта] [@кошелёк] [дата] [// комментарий] — дал в долг\n"
+    "/borrow <у кого> <сумма> … — взял в долг\n"
+    "/repay <кто> <сумма> … — вернули или возвращаю долг (займ заводится в приложении)\n"
     "/default <кошелёк> — кошелёк по умолчанию для трат\n"
     "/tz <пояс> — часовой пояс, например /tz Europe/Moscow\n"
     "/unlink — отключить бота от кошелька\n"
@@ -389,6 +393,10 @@ std::vector<telegram::BotCommand> menu_commands(bool ai_enabled) {
         {"wallets", "Кошельки и балансы"},
         {"last", "Последние операции"},
         {"categories", "Категории"},
+        {"debts", "Долги"},
+        {"lend", "Дал в долг"},
+        {"borrow", "Взял в долг"},
+        {"repay", "Возврат долга"},
     };
     if (ai_enabled) {
         out.push_back({"ai", "Кто отвечает на вопросы"});
@@ -478,8 +486,9 @@ void Bot::handle(const telegram::Update& update) {
         return;
     }
 
-    static const std::unordered_set<std::string> kLinkedCommands = {"wallets", "categories", "last",
-                                                                    "default", "tz",         "unlink"};
+    static const std::unordered_set<std::string> kLinkedCommands = {"wallets", "categories", "last",  "debts",
+                                                                    "lend",    "borrow",     "repay", "default",
+                                                                    "tz",      "unlink"};
     // Команды ИИ — только при заданном WALLET_AI_URL; без него — непонятое.
     static const std::unordered_set<std::string> kAiCommands = {"new", "ai"};
     bool ai_command = ai_ != nullptr && kAiCommands.count(cmd.name) != 0;
@@ -494,6 +503,10 @@ void Bot::handle(const telegram::Update& update) {
         if (cmd.name == "wallets") handle_wallets(update, *link);
         else if (cmd.name == "categories") handle_categories(update, *link);
         else if (cmd.name == "last") handle_last(update, *link, cmd.args);
+        else if (cmd.name == "debts") handle_debts(update, *link, cmd.args);
+        else if (cmd.name == "lend") handle_debt_command(update, *link, debts::Kind::Lend, cmd.args);
+        else if (cmd.name == "borrow") handle_debt_command(update, *link, debts::Kind::Borrow, cmd.args);
+        else if (cmd.name == "repay") handle_debt_command(update, *link, debts::Kind::Repay, cmd.args);
         else if (cmd.name == "default") handle_default(update, *link, cmd.args);
         else if (cmd.name == "tz") handle_tz(update, *link, cmd.args);
         else if (cmd.name == "new") handle_new(update, *link);
@@ -649,6 +662,7 @@ const resolver::Accounts* Bot::accounts(const telegram::Update& update, const li
     if (!body) return nullptr;
     CachedAccounts& slot = accounts_cache_[link.tg_user_id];
     slot.accounts = resolver::parse_accounts(*body);
+    slot.debt_accounts = debts::parse_debt_accounts(*body);
     slot.fetched_at = now();
     return &slot.accounts;
 }
@@ -696,8 +710,47 @@ void Bot::handle_wallets(const telegram::Update& update, const links::Link& link
         out += (w.uuid == link.default_wallet_uuid ? "★ " : "• ") + w.name + " — " +
                text::format_amount(amount, std::to_string(w.precision), w.symbol) + "\n";
     }
+    // Итог по долгам — необязательная строка: отчёт долгов недоступен или
+    // долгов нет — её просто нет (design D7), кошельки это не ломает.
+    std::string eq = eq_currency_for(link, *wallets);
+    if (!eq.empty()) {
+        std::string today = tz::local_date(link.tz, now());
+        auto debts_body = report_try(link, debts_path(today, eq));
+        if (debts_body) {
+            auto report = debts::parse_report(*debts_body);
+            if (report) {
+                std::string line = debts::wallets_line(*report, eq_format(*wallets, eq));
+                if (!line.empty()) out += "\n" + line + "\n";
+            }
+        }
+    }
     if (link.default_wallet_uuid.empty()) out += "\nКошелёк по умолчанию для трат: /default <имя>";
     reply(update, out);
+}
+
+std::string Bot::debts_path(const std::string& today, const std::string& eq_currency) {
+    // Граница `to` — timestamp: дата без времени значит полночь и потеряла бы
+    // сегодняшние операции, поэтому конец дня.
+    return "/api/reports/debts?from=" + today + "T00:00:00&to=" + today +
+           "T23:59:59&eq_currency=" + reports::url_encode(eq_currency);
+}
+
+debts::Eq Bot::eq_format(const std::vector<resolver::Wallet>& wallets, const std::string& iso) {
+    for (const auto& w : wallets) {
+        if (w.iso_code == iso) return {w.precision, w.symbol.empty() ? iso : w.symbol};
+    }
+    return {2, iso};
+}
+
+std::optional<json> Bot::report_try(const links::Link& link, const std::string& path_and_query) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        sessions::Access access = sessions_.access_token(link.tg_user_id, /*force_refresh=*/attempt > 0);
+        if (access.status != sessions::Access::Status::Ok) return std::nullopt;
+        reports::Response r = reports_.get(path_and_query, access.token);
+        if (r.status == 200) return r.body;
+        if (r.status != 401) return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 void Bot::handle_categories(const telegram::Update& update, const links::Link& link) {
@@ -1483,6 +1536,11 @@ void Bot::handle_callback(const telegram::Update& update) {
         handle_ai_callback(update);
         return;
     }
+    // Кнопки долговых черновиков — тоже свой префикс и разбор.
+    if (callback::is_debt(update.callback_data)) {
+        handle_debt_callback(update);
+        return;
+    }
     auto action = callback::parse(update.callback_data);
     if (!action) {
         result = "bad_data";
@@ -1500,6 +1558,14 @@ void Bot::handle_callback(const telegram::Update& update) {
     if (d != nullptr && link && d->tg_user_id == update.from_id && d->user_id != link->user_id) {
         drafts_.erase(action->draft_id);
         d = nullptr;
+    }
+    // Долговой черновик с кнопкой траты («12:ok» вместо «dt:12:ok») — не наша
+    // кнопка: молча, карточку долга не трогаем.
+    if (d != nullptr && d->debt) {
+        result = "bad_data";
+        log();
+        answer("", false);
+        return;
     }
     if (d == nullptr) {
         result = "stale";
@@ -1740,6 +1806,547 @@ Bot::SaveReply Bot::save_draft(const telegram::Update& update, const links::Link
                                                       {"http_status", r.http_status},
                                                       {"error", r.error}});
         give_up("ошибка сервиса, внесите трату в приложении.");
+        return {"", false, "rejected"};
+    }
+    return {"", false, "unknown"};
+}
+
+// --- Долги (change telegram-debts) -------------------------------------------
+
+namespace {
+
+// События tg_debts_* и счётчики — без сумм и имён контрагентов (как у трат).
+void count_debts(const char* result) {
+    metrics::inc_counter("tg_debts_total", "Команда /debts по исходу.", "result", result);
+}
+
+void count_debt_command(const char* result) {
+    metrics::inc_counter("tg_debt_command_total", "Команды /lend, /borrow, /repay по итогу разбора.", "result",
+                         result);
+}
+
+void count_debt_push(const std::string& result) {
+    metrics::inc_counter("tg_debt_push_total", "Запись долговой операции («✓ Записать») по исходу.", "result",
+                         result);
+}
+
+std::string names_list(const std::vector<std::string>& names) {
+    std::string out;
+    for (const auto& n : names) out += (out.empty() ? "" : ", ") + n;
+    return out;
+}
+
+// Ответ на «не знаю такого контрагента» и «подходит несколько».
+std::string counterparty_miss_text(const text::Match& m, const std::string& query, const debts::Report& report) {
+    if (m.kind == text::Match::Kind::Ambiguous) {
+        std::string out = "Подходит несколько контрагентов, уточните:";
+        for (const auto& c : m.candidates) out += "\n• " + c.name;
+        return out;
+    }
+    std::vector<std::string> names = debts::names_with_debts(report);
+    std::string out = "Не знаю контрагента «" + query + "».";
+    out += names.empty() ? " Долгов нет." : "\nДолги есть у: " + names_list(names);
+    return out;
+}
+
+// Почему черновик нельзя довести до карточки.
+std::string debt_reject_text(const debts::Data& d, debts::Advance a, const std::string& need_iso) {
+    switch (a) {
+    case debts::Advance::NoLoan:
+        return "У «" + d.counterparty_name + "» нет займа" + (need_iso.empty() ? std::string{} : " в " + need_iso) +
+               ". Заведите его в приложении: Кошельки → Новый заём — и повторите команду.";
+    case debts::Advance::NoWalletInCurrency:
+        return "Нет кошелька в " + need_iso + " — конвертации нет. Кошельки — /wallets";
+    case debts::Advance::NothingToRepay:
+        return "Долга перед «" + d.counterparty_name +
+               "» нет — вернуть нечего. Для нового займа используйте /lend или /borrow.";
+    case debts::Advance::NoWallets:
+        return texts::kNoWallets;
+    case debts::Advance::Precision: {
+        const resolver::Wallet* w = debts::chosen_wallet(d);
+        return w != nullptr ? precision_text(*w) : std::string(texts::kUnknown);
+    }
+    case debts::Advance::Ready:
+        break;
+    }
+    return {};
+}
+
+} // namespace
+
+void Bot::handle_debts(const telegram::Update& update, const links::Link& link, const std::string& args) {
+    const resolver::Accounts* acc = accounts(update, link, /*fresh=*/false);
+    if (acc == nullptr) return;
+    std::string eq = eq_currency_for(link, acc->wallets);
+    if (eq.empty()) {
+        reply(update, texts::kNoWallets);
+        return;
+    }
+    debts::Eq fmt = eq_format(acc->wallets, eq);
+    std::string today = tz::local_date(link.tz, now());
+    auto body = report_get(update, link, debts_path(today, eq));
+    if (!body) {
+        count_debts("unavailable");
+        return;
+    }
+    auto report = debts::parse_report(*body);
+    if (!report) {
+        count_debts("bad_response");
+        applog::warn("debts report unreadable", {{"event", "tg_debts_bad_response"}, {"tg_user_id", link.tg_user_id}});
+        reply(update, texts::kUnavailable);
+        return;
+    }
+
+    const char* result = "list";
+    std::string out;
+    if (args.empty()) {
+        result = debts::any_visible(*report) ? "list" : "empty";
+        out = debts::render_list(*report, fmt);
+    } else {
+        text::Match m = debts::match_counterparty(args, *report);
+        if (m.kind == text::Match::Kind::Found) {
+            result = "counterparty";
+            for (const auto& c : report->counterparties) {
+                if (c.uuid == m.found.uuid) out = debts::render_counterparty(c);
+            }
+        } else {
+            result = m.kind == text::Match::Kind::Ambiguous ? "ambiguous" : "not_found";
+            out = counterparty_miss_text(m, args, *report);
+        }
+    }
+    count_debts(result);
+    applog::info("debts shown", {{"event", "tg_debts_shown"}, {"tg_user_id", link.tg_user_id}, {"result", result}});
+    reply(update, out);
+}
+
+void Bot::handle_debt_command(const telegram::Update& update, const links::Link& link, debts::Kind kind,
+                              const std::string& args) {
+    // Нет контрагента или суммы — строка использования без похода в сервисы.
+    if (!debts::has_amount_candidate(args)) {
+        count_debt_command("usage");
+        reply(update, debts::usage(kind));
+        return;
+    }
+
+    // fresh: долговые кошельки и займы могли заводить минуту назад.
+    const resolver::Accounts* acc = accounts(update, link, /*fresh=*/true);
+    if (acc == nullptr) return;
+    std::time_t t = now();
+    std::string today = tz::local_date(link.tz, t);
+    debts::Parsed parsed = debts::parse_command(args, resolver::names_for_parser(*acc),
+                                                {today, tz::local_time_seconds(link.tz, t)});
+    if (parsed.status == debts::Parsed::Status::Usage) {
+        count_debt_command("usage");
+        reply(update, debts::usage(kind));
+        return;
+    }
+    if (parsed.status == debts::Parsed::Status::Error) {
+        count_debt_command("parse_failed");
+        reply(update, parse_error_text(parsed.reason));
+        return;
+    }
+    if (acc->wallets.empty()) {
+        count_debt_command("rejected");
+        reply(update, texts::kNoWallets);
+        return;
+    }
+
+    std::string eq = eq_currency_for(link, acc->wallets);
+    std::vector<debts::AccountRef> refs = accounts_cache_[link.tg_user_id].debt_accounts;
+    std::vector<resolver::Wallet> wallets = acc->wallets;
+    auto body = report_get(update, link, debts_path(today, eq));
+    if (!body) {
+        count_debt_command("unavailable");
+        return;
+    }
+    auto report = debts::parse_report(*body);
+    if (!report) {
+        count_debt_command("unavailable");
+        reply(update, texts::kUnavailable);
+        return;
+    }
+
+    text::Match m = debts::match_counterparty(parsed.counterparty, *report);
+    if (m.kind != text::Match::Kind::Found) {
+        count_debt_command(m.kind == text::Match::Kind::Ambiguous ? "ambiguous_counterparty" : "no_counterparty");
+        reply(update, counterparty_miss_text(m, parsed.counterparty, *report));
+        return;
+    }
+
+    drafts::Draft d;
+    debts::Data& dd = d.debt.emplace();
+    dd.kind = kind;
+    dd.counterparty_uuid = m.found.uuid;
+    dd.counterparty_name = m.found.name;
+    dd.expense = parsed.expense;
+    dd.loans = debts::loans_of(*report, m.found.uuid, refs);
+    dd.wallets = wallets;
+    debts::pick_wallet(dd, link.default_wallet_uuid);
+
+    std::string need_iso;
+    debts::Advance a = debts::advance(dd, &need_iso);
+    if (a != debts::Advance::Ready) {
+        count_debt_command(a == debts::Advance::NoLoan ? "no_loan" : "rejected");
+        reply(update, debt_reject_text(dd, a, need_iso));
+        return;
+    }
+
+    d.id = std::to_string(update.update_id);
+    d.tg_user_id = link.tg_user_id;
+    d.user_id = link.user_id;
+    d.chat_id = update.chat_id;
+    d.created_at = t;
+    count_debt_command(dd.step == debts::Data::Step::Card ? "draft" : "ask");
+    applog::info("debt draft", {{"event", "tg_debt_draft"},
+                                {"tg_user_id", link.tg_user_id},
+                                {"kind", debts::command_name(kind)},
+                                {"step", dd.step == debts::Data::Step::Card ? "card" : "ask"}});
+    debts::Message msg = debts::render(dd, d.id, today, tz::local_date(link.tz, t, -1));
+    // Сначала сообщение, потом черновик: без message_id править нечего.
+    d.message_id = tg_.send_message(update.chat_id, text::truncate_utf8(msg.text, kMaxMessageBytes), msg.keyboard);
+    drafts_.put(std::move(d), t);
+}
+
+void Bot::handle_debt_callback(const telegram::Update& update) {
+    bool answered = false;
+    auto answer = [&](const std::string& text, bool alert) {
+        if (answered || update.callback_id.empty()) return;
+        answered = true;
+        tg_.answer_callback(update.callback_id, text, alert);
+    };
+    std::string result = "ok";
+    std::string action_name = "-";
+    std::string draft_id;
+    auto log = [&] {
+        metrics::inc_counter("tg_callbacks_total", "Нажатия кнопок черновика по итогу.", "result", result);
+        applog::info("debt callback", {{"event", "tg_debt_callback"},
+                                       {"tg_user_id", update.from_id},
+                                       {"draft_id", draft_id},
+                                       {"action", action_name},
+                                       {"result", result}});
+    };
+
+    auto action = callback::parse_debt(update.callback_data);
+    if (!action) {
+        result = "bad_data";
+        log();
+        answer("", false);
+        return;
+    }
+    draft_id = action->draft_id;
+    action_name = callback::debt_kind_name(action->kind);
+
+    auto link = store_.find_link(update.from_id);
+    drafts::Draft* d = drafts_.find(action->draft_id, now());
+    if (d != nullptr && link && d->tg_user_id == update.from_id && d->user_id != link->user_id) {
+        drafts_.erase(action->draft_id);
+        d = nullptr;
+    }
+    // Черновик траты с кнопкой долга — не наша кнопка.
+    if (d != nullptr && !d->debt) {
+        result = "bad_data";
+        log();
+        answer("", false);
+        return;
+    }
+    if (d == nullptr) {
+        result = "stale";
+        log();
+        if (update.message_id != 0) tg_.edit_message(update.chat_id, update.message_id, texts::kDraftStale, {});
+        answer(texts::kDraftStale, false);
+        return;
+    }
+    if (d->tg_user_id != update.from_id) {
+        result = "foreign";
+        log();
+        answer("", false);
+        return;
+    }
+    if (!link) {
+        result = "not_linked";
+        log();
+        answer(texts::kNotLinked, true);
+        return;
+    }
+    applog::set_user(link->user_id);
+
+    std::time_t t = now();
+    std::string today = tz::local_date(link->tz, t);
+    std::string yesterday = tz::local_date(link->tz, t, -1);
+    std::int64_t message_id = update.message_id != 0 ? update.message_id : d->message_id;
+    debts::Data& dd = *d->debt;
+    std::string answer_text;
+    bool alert = false;
+
+    if (dd.step == debts::Data::Step::Done && action->kind != callback::DebtKind::Save) {
+        result = "done";
+        log();
+        answer("Уже записано.", false);
+        return;
+    }
+    if (dd.attempted && action->kind != callback::DebtKind::Save) {
+        result = "locked";
+        log();
+        answer("Сначала проверьте, записана ли операция, — «✓ Проверить ещё раз».", true);
+        return;
+    }
+    if (action->kind == callback::DebtKind::Save) {
+        SaveReply saved = save_debt(update, *link, *d, message_id, today, yesterday);
+        result = saved.result;
+        count_debt_push(saved.result);
+        log();
+        answer(saved.text, saved.alert);
+        return;
+    }
+
+    auto contains = [](const std::vector<std::size_t>& v, std::size_t n) {
+        return std::find(v.begin(), v.end(), n) != v.end();
+    };
+    const std::size_t n = static_cast<std::size_t>(action->number);
+    std::string need_iso;
+    debts::Advance adv = debts::Advance::Ready;
+    switch (action->kind) {
+    case callback::DebtKind::PickLoan:
+        // Только из показанных кандидатов: индекс приходит от клиента.
+        if (n >= dd.loans.size() || !contains(dd.loan_candidates, n)) {
+            result = "bad_data";
+            break;
+        }
+        dd.loan = n;
+        adv = debts::advance(dd, &need_iso);
+        break;
+    case callback::DebtKind::PickWallet:
+        if (n >= dd.wallets.size() || !contains(dd.wallet_candidates, n)) {
+            result = "bad_data";
+            break;
+        }
+        dd.wallet = n;
+        dd.wallet_why = debts::Data::WalletWhy::None;
+        adv = debts::advance(dd, &need_iso);
+        if (adv == debts::Advance::Precision) {
+            answer_text = debt_reject_text(dd, adv, need_iso);
+            alert = true;
+            result = "rejected";
+            dd.wallet.reset();
+            debts::ask_wallet(dd);
+            adv = debts::Advance::Ready;
+        }
+        break;
+    case callback::DebtKind::EditWallet:
+        debts::ask_wallet(dd);
+        break;
+    case callback::DebtKind::Cancel: {
+        std::string text = "✕ Не записано: " + debts::summary(dd, today, yesterday);
+        drafts_.erase(action->draft_id);
+        log();
+        tg_.edit_message(update.chat_id, message_id, text::truncate_utf8(text, kMaxMessageBytes), {});
+        answer("", false);
+        return;
+    }
+    case callback::DebtKind::Save:
+        break; // выше
+    }
+
+    if (adv != debts::Advance::Ready) {
+        // Выбор привёл в тупик (нет кошелька в валюте займа, нулевой остаток):
+        // черновик выбрасываем с причиной.
+        std::string text = "✕ Не записано: " + debts::summary(dd, today, yesterday) + " — " +
+                           debt_reject_text(dd, adv, need_iso);
+        drafts_.erase(action->draft_id);
+        result = "rejected";
+        log();
+        tg_.edit_message(update.chat_id, message_id, text::truncate_utf8(text, kMaxMessageBytes), {});
+        answer("", false);
+        return;
+    }
+
+    log();
+    if (result == "ok" || result == "rejected") {
+        debts::Message m = debts::render(dd, d->id, today, yesterday);
+        d->message_id = message_id;
+        tg_.edit_message(update.chat_id, message_id, text::truncate_utf8(m.text, kMaxMessageBytes), m.keyboard);
+    }
+    answer(answer_text, alert);
+}
+
+Bot::SaveReply Bot::save_debt(const telegram::Update& update, const links::Link& link, drafts::Draft& d,
+                              std::int64_t message_id, const std::string& today, const std::string& yesterday) {
+    debts::Data& dd = *d.debt;
+    auto show = [&] {
+        debts::Message m = debts::render(dd, d.id, today, yesterday);
+        d.message_id = message_id;
+        tg_.edit_message(update.chat_id, message_id, text::truncate_utf8(m.text, kMaxMessageBytes), m.keyboard);
+    };
+    auto give_up = [&](const std::string& why) {
+        std::string text = "✕ Не записано: " + debts::summary(dd, today, yesterday) + " — " + why;
+        std::string id = d.id;
+        drafts_.erase(id); // d и dd дальше не трогаем
+        tg_.edit_message(update.chat_id, message_id, text::truncate_utf8(text, kMaxMessageBytes), {});
+    };
+
+    if (dd.step == debts::Data::Step::Done) return {"Уже записано.", false, "done"};
+
+    // Сверка — только до первой попытки: после неясного исхода содержимое
+    // закреплено, повтор идёт тем же батчем как есть.
+    if (!dd.attempted) {
+        const resolver::Accounts* acc = accounts(update, link, /*fresh=*/true);
+        if (acc == nullptr) return {"", false, "accounts_unavailable"}; // ответ уже отправлен
+        std::vector<debts::AccountRef> refs = accounts_cache_[link.tg_user_id].debt_accounts;
+        std::vector<resolver::Wallet> wallets = acc->wallets;
+        std::string eq = eq_currency_for(link, wallets);
+        auto body = report_get(update, link, debts_path(today, eq));
+        if (!body) return {"", false, "debts_unavailable"};
+        auto report = debts::parse_report(*body);
+        if (!report) return {texts::kUnavailable, true, "debts_unavailable"};
+
+        std::string wallet_uuid = dd.wallet ? dd.wallets[*dd.wallet].uuid : std::string{};
+        std::string loan_uuid = dd.loan ? dd.loans[*dd.loan].uuid : std::string{};
+        int old_sign = dd.repay_sign;
+        dd.wallets = wallets;
+        dd.loans = debts::loans_of(*report, dd.counterparty_uuid, refs);
+        dd.wallet.reset();
+        dd.loan.reset();
+        for (std::size_t i = 0; i < dd.wallets.size(); ++i) {
+            if (dd.wallets[i].uuid == wallet_uuid) dd.wallet = i;
+        }
+        for (std::size_t i = 0; i < dd.loans.size(); ++i) {
+            if (dd.loans[i].uuid == loan_uuid) dd.loan = i;
+        }
+
+        bool lost_wallet = !wallet_uuid.empty() && !dd.wallet;
+        bool lost_loan = !loan_uuid.empty() && !dd.loan;
+        if (lost_wallet || lost_loan) {
+            // Заём архивировали или удалили, кошелёк пропал: спрашиваем заново.
+            dd.wallet_why = debts::Data::WalletWhy::None;
+            std::string need_iso;
+            debts::Advance a = debts::advance(dd, &need_iso);
+            if (a != debts::Advance::Ready) {
+                give_up(lost_loan ? "заём архивировали или удалили в приложении." : debt_reject_text(dd, a, need_iso));
+                return {"", false, "lost"};
+            }
+            show();
+            return {lost_loan ? "Заём архивировали или удалили в приложении — выберите заново."
+                              : "Кошелёк удалили в приложении — выберите заново.",
+                    true, "lost"};
+        }
+
+        // /repay: направление зависит от знака остатка, а он мог измениться
+        // на телефоне между карточкой и «✓».
+        const debts::Loan& loan = dd.loans[*dd.loan];
+        int new_sign = debts::sign_of(loan.balance);
+        if (dd.kind == debts::Kind::Repay) {
+            if (new_sign == 0) {
+                give_up("Долг уже закрыт — вернуть нечего.");
+                return {"Долг уже закрыт — вернуть нечего.", true, "closed"};
+            }
+            if (new_sign != old_sign) {
+                std::string need_iso;
+                debts::Advance a = debts::advance(dd, &need_iso);
+                if (a != debts::Advance::Ready) {
+                    give_up(debt_reject_text(dd, a, need_iso));
+                    return {"", false, "lost"};
+                }
+                show();
+                return {"Остаток изменился — направление пересчитано, проверьте карточку.", true, "direction_changed"};
+            }
+        }
+        if (!dd.wallet || !resolver::fits_precision(dd.expense, dd.wallets[*dd.wallet])) {
+            return {dd.wallet ? precision_text(dd.wallets[*dd.wallet]) : std::string(texts::kUnknown), true, "precision"};
+        }
+    }
+    if (!dd.loan || !dd.wallet) {
+        // Не с карточки (двойной клик на старой клавиатуре) — показать, что нужно.
+        std::string need_iso;
+        debts::advance(dd, &need_iso);
+        show();
+        return {"", false, "incomplete"};
+    }
+
+    const debts::Loan& loan = dd.loans[*dd.loan];
+    const resolver::Wallet& w = dd.wallets[*dd.wallet];
+    bool into_debt = debts::to_debt(dd);
+
+    std::string base = config_.bot_username + ":" + std::to_string(link.tg_user_id) + ":" + d.id + ":debt";
+    wallet::Expense e;
+    e.batch_id = uuidgen::v5(kDraftNamespace, base + ":batch");
+    e.op_uuid = uuidgen::v5(kDraftNamespace, base + ":op");
+    e.date = dd.expense.datetime;
+    // Перевод «кошелёк → кошелёк»: acc_fr_uuid — wallet_uuid, acc_to_uuid —
+    // category_uuid (имена полей — от траты).
+    e.wallet_uuid = into_debt ? w.uuid : loan.uuid;
+    e.category_uuid = into_debt ? loan.uuid : w.uuid;
+    e.amount = dd.expense.amount;
+    e.comment = dd.expense.comment;
+
+    wallet::PushResult r;
+    bool called = with_token(update, link, [&](const std::string& token) {
+        r = wallet_.push_expense(e, token);
+        return r.status == wallet::PushResult::Status::Unauthorized;
+    });
+    if (!called) return {"", false, "token_unavailable"}; // with_token уже ответил сообщением
+
+    applog::info("debt push", {{"event", "tg_debt_push"},
+                               {"tg_user_id", link.tg_user_id},
+                               {"draft_id", d.id},
+                               {"kind", debts::command_name(dd.kind)},
+                               {"status", wallet::status_name(r.status)},
+                               {"http_status", r.http_status},
+                               {"seq", r.seq},
+                               {"retry", dd.attempted}});
+
+    using S = wallet::PushResult::Status;
+    switch (r.status) {
+    case S::Ok:
+    case S::AlreadyExists: {
+        // Новый остаток: свежим отчётом (после повтора неясной записи
+        // снимок мог устареть), иначе — расчётом по снимку, если записи
+        // не пробовали повторять.
+        std::string balance;
+        std::string eq = eq_currency_for(link, dd.wallets);
+        auto fresh = eq.empty() ? std::nullopt : report_try(link, debts_path(today, eq));
+        if (fresh) {
+            auto report = debts::parse_report(*fresh);
+            if (report) {
+                for (const auto& c : report->counterparties) {
+                    for (const auto& row : c.rows) {
+                        if (row.account_uuid == loan.uuid) balance = row.balance;
+                    }
+                }
+            }
+        }
+        if (balance.empty() && !dd.attempted) {
+            balance = debts::apply_delta(loan.balance, dd.expense.amount, into_debt, loan.precision);
+        }
+        if (!balance.empty()) dd.done_text = "Остаток: " + debts::balance_text(loan, balance) + ".";
+        dd.step = debts::Data::Step::Done;
+        dd.attempted = false;
+        show();
+        return {"Записано.", false, "saved"};
+    }
+    case S::Unavailable:
+        dd.attempted = true;
+        show();
+        return {"Сервер недоступен — нажмите «Проверить ещё раз» чуть позже.", true, "unavailable"};
+    case S::Unauthorized:
+        applog::error("wallet-api rejects bot token", {{"event", "tg_debt_push_unauthorized"},
+                                                       {"tg_user_id", link.tg_user_id}});
+        return {texts::kUnavailable, true, "unauthorized"};
+    case S::MissingReference:
+        // Заём или кошелёк удалили насовсем между сверкой и записью. 409 —
+        // батч не применён; справочник перечитаем при следующей команде.
+        dd.attempted = false;
+        forget_accounts(link.tg_user_id);
+        give_up("заём или кошелёк удалили в приложении — повторите команду.");
+        return {"", false, "missing_reference"};
+    case S::Reader:
+        give_up("у вас в этом кошельке роль «читатель», записывать нельзя.");
+        return {"", false, "reader"};
+    case S::Rejected:
+        applog::error("wallet-api rejected debt operation", {{"event", "tg_debt_push_rejected"},
+                                                             {"tg_user_id", link.tg_user_id},
+                                                             {"http_status", r.http_status},
+                                                             {"error", r.error}});
+        give_up("ошибка сервиса, внесите операцию в приложении.");
         return {"", false, "rejected"};
     }
     return {"", false, "unknown"};

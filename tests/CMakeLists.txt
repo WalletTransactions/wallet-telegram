@@ -6,6 +6,7 @@ add_executable(wallet_telegram_tests
     test_resolver.cpp
     test_callback.cpp
     test_drafts.cpp
+    test_debts.cpp
     test_wallet_client.cpp
     test_metrics.cpp
     test_bot.cpp

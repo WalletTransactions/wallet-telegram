@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "debts.hpp"
 #include "expense/strict.hpp"
 #include "expense/resolver.hpp"
 
@@ -73,6 +74,12 @@ struct Draft {
     // сообщении, — отказ (конвертации нет). Кандидатов resolver'а это не
     // касается — их он уже подобрал под валюту.
     bool wallet_strict_currency = false;
+
+    // Долговая операция (/lend, /borrow, /repay, change telegram-debts):
+    // непусто — это не трата, остальные поля черновика не используются, а
+    // кнопки приходят с префиксом "dt:" (callback::DebtKind). Одно
+    // хранилище — общие TTL и лимит на пользователя.
+    std::optional<debts::Data> debt;
 };
 
 class Drafts {
