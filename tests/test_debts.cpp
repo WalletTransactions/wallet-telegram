@@ -186,6 +186,31 @@ TEST(debts_decimal_helpers) {
     CHECK_EQ(debts::apply_delta("мусор", "1", true, 2), std::string("мусор")); // не число — как было
 }
 
+// Диапазон сумм: на платформах без __int128 (ARMv6/ARMv7, контур на Raspberry Pi 1 B)
+// деньги считаются в int64_t (целая часть до ~9,2·10^10), иначе — в __int128 (до 2^100).
+// Условие то же, что в debts.cpp; WALLET_TELEGRAM_NO_INT128 включает запасной путь на x86.
+#if defined(__SIZEOF_INT128__) && !defined(WALLET_TELEGRAM_NO_INT128)
+constexpr bool kWideInt128 = true;
+#else
+constexpr bool kWideInt128 = false;
+#endif
+
+TEST(debts_decimal_large_amounts) {
+    // Общий диапазон обоих путей: десятки миллиардов с копейками считаются точно.
+    CHECK_EQ(debts::sign_of("90000000000.50"), 1);
+    CHECK_EQ(debts::sign_of("-90000000000.50"), -1);
+    CHECK_EQ(debts::apply_delta("90000000000.50", "0.50", true, 2), std::string("90000000001.00"));
+    CHECK_EQ(debts::apply_delta("-90000000000.50", "0.50", true, 2), std::string("-90000000000.00"));
+    CHECK_EQ(debts::apply_delta("90000000000.00", "90000000000.00", false, 2), std::string("0.00"));
+
+    // Сверх запасного диапазона: на int64 — «не число» (баланс не меняем), на __int128 считается.
+    CHECK_EQ(debts::sign_of("92233720368"), kWideInt128 ? 1 : 0);
+    CHECK_EQ(debts::apply_delta("92233720367", "92233720367", true, 2),
+             kWideInt128 ? std::string("184467440734.00") : std::string("92233720367"));
+    // Число длиннее обоих пределов (10^31 > 2^100): «не число», баланс не меняется на любом пути.
+    CHECK_EQ(debts::apply_delta("1", "10000000000000000000000000000000", true, 2), std::string("1"));
+}
+
 TEST(debts_parse_command_basic) {
     auto p = debts::parse_command("Вася 5000 @наличные вчера // на такси", names(), kNow);
     REQUIRE(p.status == debts::Parsed::Status::Ok);
