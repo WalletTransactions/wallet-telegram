@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 
 #include "callback.hpp"
 #include "card.hpp"
@@ -12,10 +13,27 @@ namespace debts {
 
 namespace {
 
-using i128 = __int128;
 // Деньги считаем целыми в масштабе 10^8 (больше знаков после точки у сумм
 // бота не бывает: parse_amount режет на 8).
 constexpr int kScale = 8;
+constexpr std::int64_t kScaleFactor = 100000000; // 10^kScale
+
+// Тип для сумм в масштабе 10^8. Где есть __int128 (x86-64, arm64) — он: целая часть
+// до 2^100. На 32-битных платформах (ARMv6/ARMv7, например контур на Raspberry Pi 1 B)
+// __int128 нет — запасной int64_t: целая часть до ~9,2·10^10, что с запасом покрывает
+// суммы бота; больше — «не число», как и сверх 2^100 на 128-битном пути.
+// WALLET_TELEGRAM_NO_INT128 включает запасной путь принудительно (проверка тестами на x86).
+#if defined(__SIZEOF_INT128__) && !defined(WALLET_TELEGRAM_NO_INT128)
+using Wide = __int128;
+constexpr Wide kWholeMax = static_cast<Wide>(1) << 100;
+#else
+using Wide = std::int64_t;
+constexpr Wide kWholeMax = INT64_MAX / kScaleFactor - 1;
+#endif
+// Предел модуля значения после parse_dec (целая часть * 10^8 + дробная): результат
+// сложения/вычитания за него не выпускаем — format_dec не должен получить значение,
+// у которого -v переполняется.
+constexpr Wide kAbsMax = kWholeMax * kScaleFactor;
 
 std::string str(const json& obj, const char* key) {
     auto it = obj.find(key);
@@ -45,19 +63,19 @@ std::string trim(const std::string& s) {
 }
 
 // "-12.50" -> -1250000000. false — не число.
-bool parse_dec(const std::string& s, i128& out) {
+bool parse_dec(const std::string& s, Wide& out) {
     std::size_t i = 0;
     bool neg = false;
     if (i < s.size() && (s[i] == '-' || s[i] == '+')) neg = s[i++] == '-';
     if (i >= s.size()) return false;
-    i128 whole = 0;
+    Wide whole = 0;
     bool any = false;
     for (; i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])) != 0; ++i) {
         whole = whole * 10 + (s[i] - '0');
         any = true;
-        if (whole > static_cast<i128>(1) << 100) return false;
+        if (whole > kWholeMax) return false;
     }
-    i128 frac = 0;
+    Wide frac = 0;
     int digits = 0;
     if (i < s.size() && s[i] == '.') {
         ++i;
@@ -71,28 +89,28 @@ bool parse_dec(const std::string& s, i128& out) {
     }
     if (!any || i != s.size()) return false;
     for (; digits < kScale; ++digits) frac *= 10;
-    i128 scale = 1;
+    Wide scale = 1;
     for (int k = 0; k < kScale; ++k) scale *= 10;
-    i128 v = whole * scale + frac;
+    Wide v = whole * scale + frac;
     out = neg ? -v : v;
     return true;
 }
 
 // Масштаб 10^8 -> "-12.50" с precision знаками (округление от нуля: числа
 // приходят уже в точности валюты, округлять приходится только мусор).
-std::string format_dec(i128 v, int precision) {
+std::string format_dec(Wide v, int precision) {
     bool neg = v < 0;
     if (neg) v = -v;
     precision = std::clamp(precision, 0, kScale);
-    i128 unit = 1;
+    Wide unit = 1;
     for (int k = 0; k < kScale - precision; ++k) unit *= 10;
-    i128 rounded = (v + unit / 2) / unit; // в единицах 10^-precision
-    i128 pow = 1;
+    Wide rounded = (v + unit / 2) / unit; // в единицах 10^-precision
+    Wide pow = 1;
     for (int k = 0; k < precision; ++k) pow *= 10;
-    i128 whole = rounded / pow;
-    i128 frac = rounded % pow;
+    Wide whole = rounded / pow;
+    Wide frac = rounded % pow;
 
-    auto to_s = [](i128 x) {
+    auto to_s = [](Wide x) {
         if (x == 0) return std::string("0");
         std::string out;
         while (x > 0) {
@@ -213,7 +231,7 @@ std::optional<Report> parse_report(const json& body) {
 }
 
 int sign_of(const std::string& decimal) {
-    i128 v = 0;
+    Wide v = 0;
     if (!parse_dec(decimal, v)) return 0;
     return v > 0 ? 1 : (v < 0 ? -1 : 0);
 }
@@ -224,10 +242,13 @@ std::string abs_decimal(const std::string& decimal) {
 }
 
 std::string apply_delta(const std::string& balance, const std::string& amount, bool to_debt, int precision) {
-    i128 b = 0;
-    i128 a = 0;
+    Wide b = 0;
+    Wide a = 0;
     if (!parse_dec(balance.empty() ? "0" : balance, b) || !parse_dec(amount, a)) return balance;
-    return format_dec(to_debt ? b + a : b - a, precision);
+    Wide r = 0;
+    bool overflow = to_debt ? __builtin_add_overflow(b, a, &r) : __builtin_sub_overflow(b, a, &r);
+    if (overflow || r > kAbsMax || r < -kAbsMax) return balance; // как и при нечисле: баланс не меняем
+    return format_dec(r, precision);
 }
 
 bool row_visible(const Row& row) { return sign_of(row.balance) != 0; }
