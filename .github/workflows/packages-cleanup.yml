@@ -41,26 +41,29 @@ jobs:
           KEEP: "10"
         run: |
           org="$GITHUB_REPOSITORY_OWNER"
-          pkg="${GITHUB_REPOSITORY#*/}"
-          # API отдаёт версии от новых к старым.
-          gh api --paginate "/orgs/$org/packages/container/$pkg/versions" \
-              --jq '.[] | [.id, (.metadata.container.tags | join(","))] | @tsv' > versions.tsv
-          echo "Всего версий: $(wc -l < versions.tsv)"
-          kept=0
-          while IFS=$'\t' read -r id tags; do
-              if [[ ",$tags," =~ ,[0-9]+\.[0-9]+\.[0-9]+, ]]; then
-                  echo "keep  $id [$tags] — финальный"
-                  continue
-              fi
-              if (( kept < KEEP )); then
-                  kept=$((kept + 1))
-                  echo "keep  $id [$tags]"
-                  continue
-              fi
-              if [[ "$DRY_RUN" == "true" ]]; then
-                  echo "would delete $id [$tags]"
-              else
-                  echo "delete $id [$tags]"
-                  gh api --method DELETE "/orgs/$org/packages/container/$pkg/versions/$id"
-              fi
-          done < versions.tsv
+          # Второй пакет — артефакты для Raspberry Pi (job armv6 в release.yml).
+          for pkg in "${GITHUB_REPOSITORY#*/}" "${GITHUB_REPOSITORY#*/}-armv6"; do
+              echo "== $pkg"
+              # API отдаёт версии от новых к старым.
+              gh api --paginate "/orgs/$org/packages/container/$pkg/versions" \
+                  --jq '.[] | [.id, (.metadata.container.tags | join(","))] | @tsv' > versions.tsv
+              echo "Всего версий: $(wc -l < versions.tsv)"
+              kept=0
+              while IFS=$'\t' read -r id tags; do
+                  if [[ ",$tags," =~ ,[0-9]+\.[0-9]+\.[0-9]+, ]]; then
+                      echo "keep  $id [$tags] — финальный"
+                      continue
+                  fi
+                  if (( kept < KEEP )); then
+                      kept=$((kept + 1))
+                      echo "keep  $id [$tags]"
+                      continue
+                  fi
+                  if [[ "$DRY_RUN" == "true" ]]; then
+                      echo "would delete $id [$tags]"
+                  else
+                      echo "delete $id [$tags]"
+                      gh api --method DELETE "/orgs/$org/packages/container/$pkg/versions/$id"
+                  fi
+              done < versions.tsv
+          done

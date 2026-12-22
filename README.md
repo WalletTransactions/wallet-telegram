@@ -265,3 +265,10 @@ API, поэтому URL запросов к Telegram не логируются.
 ## Взаимный TLS внутри контура (необязательно)
 
 Change `add-internal-mtls` (wallet-infra, шаг 7). `INTERNAL_MTLS=true` (его задаёт `compose.mtls.yaml`, весь контур) вместе с `TLS_CERT`, `TLS_KEY`, `TLS_CA` включает mTLS на сервере сервиса: клиентский сертификат от CA контура обязателен, рукопожатие без него не завершается; вызовы к другим сервисам контура идут по https с сертификатом. Без `INTERNAL_MTLS` сервер остаётся обычным HTTP, как раньше (`TLS_*` сами по себе включают только mTLS к служебному порту google-auth). Неполные `TLS_*` или нечитаемые файлы — ошибка старта. Подробнее — `wallet-infra/infra/env/README.md`, «mTLS внутри контура».
+
+## Артефакт для Raspberry Pi
+
+Тег `vX.Y.Z-rc.N` публикует не только образ, но и пакет
+`ghcr.io/wallettransactions/wallet-telegram-armv6` с бинарником под ARMv6 (Pi 1 B),
+финальный тег копирует его без пересборки. Собирает общий workflow
+`service-armv6.yml` в wallet-infra, ставит на Pi `infra/rpi/install.sh` там же.
