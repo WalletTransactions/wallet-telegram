@@ -9,6 +9,10 @@
 #                 выкатывает его в prod, только если этот digest прошёл test.
 #                 Нет rc на коммите — workflow падает, образ не публикуется.
 #
+# Параллельно тем же тегом публикуется артефакт для Raspberry Pi 1 B —
+# ghcr.io/wallettransactions/<сервис>-armv6 (job armv6, wallet-infra:
+# .github/workflows/service-armv6.yml). Образ и выкат в test его не ждут.
+#
 # X.Y.Z тега обязан совпадать с файлом VERSION — его же сервис отдаёт в
 # GET /version, по нему smoke после выката сверяет, что поднялось именно то.
 name: Release
@@ -157,3 +161,16 @@ jobs:
               echo "::error::digest финального тега не совпал с rc"
               exit 1
           fi
+
+  # Сборка под qemu долгая, поэтому отдельный job: от него ничего не зависит.
+  # Условие — как у rc-image: tests у сервиса без юнит-тестов считается skipped.
+  armv6:
+    name: ARMv6
+    needs: [meta, tests]
+    if: ${{ !failure() && !cancelled() }}
+    uses: WalletTransactions/wallet-infra/.github/workflows/service-armv6.yml@main
+    with:
+      binary: wallet_telegram
+      cmake-args: -DWALLET_TELEGRAM_BUILD_TESTS=OFF
+      version: ${{ needs.meta.outputs.version }}
+      rc: ${{ needs.meta.outputs.rc }}
